@@ -5,6 +5,8 @@
 import { API_PROVIDERS, USER } from "../../../common/constants"
 import { ChatMessage, InferenceUsage } from "../types"
 
+import { hasFimMarkers, takesSuffix } from "./native-fim"
+
 /** OpenAI's completions API rejects more than four stop sequences. */
 const MAX_HOSTED_STOP_SEQUENCES = 4
 
@@ -28,6 +30,10 @@ export interface RequestOptionsOllama extends RequestBodyBase {
 
 export interface StreamBodyOpenAI extends RequestBodyBase {
   max_tokens?: number
+  /** llama.cpp: reuse the evaluated prompt of the request before. */
+  cache_prompt?: boolean
+  /** DeepSeek and Mistral: the text after the hole. */
+  suffix?: string
 }
 
 export type FimRequestBody = RequestBodyBase | RequestOptionsOllama | StreamBodyOpenAI
@@ -105,6 +111,8 @@ export interface FimRequestOptions {
   model: string
   keepAlive?: string | number
   stop?: string[]
+  /** The text after the hole, for endpoints that take it apart from `prompt`. */
+  suffix?: string
   /** Set when `prompt` is this chat already rendered with its template. */
   messages?: ChatMessage[]
 }
@@ -119,7 +127,6 @@ export function createStreamRequestBodyFim(
   const maxTokens = options.numPredictFim > 0 ? options.numPredictFim : undefined
 
   switch (provider) {
-    case API_PROVIDERS.OpenAICompatible:
     case API_PROVIDERS.OpenWebUI:
     case API_PROVIDERS.Ollama:
     case API_PROVIDERS.TwinnyP2P:
@@ -128,14 +135,16 @@ export function createStreamRequestBodyFim(
         prompt,
         stream: true,
         keep_alive: options.keepAlive === "-1" ? -1 : options.keepAlive,
-        // The prompt is already a chat: Ollama must not template it again.
-        ...(options.messages ? { raw: true } : {}),
+        // Already a chat or marked for the model: Ollama must not template it
+        // again. Other text may be a custom template that needs the model's.
+        ...(options.messages || hasFimMarkers(prompt) ? { raw: true } : {}),
         options: {
           temperature: options.temperature,
           num_predict: options.numPredictFim,
           ...(stop ? { stop } : {})
         }
       }
+    case API_PROVIDERS.OpenAICompatible:
     case API_PROVIDERS.LMStudio:
       return {
         model: options.model,
@@ -153,12 +162,26 @@ export function createStreamRequestBodyFim(
       return {
         model: options.model,
         prompt,
+        ...(options.suffix && takesSuffix(provider) ? { suffix: options.suffix } : {}),
         stream: true,
         temperature: options.temperature,
         max_tokens: maxTokens,
         stop: stop?.slice(0, MAX_HOSTED_STOP_SEQUENCES)
       }
     case API_PROVIDERS.LlamaCpp:
+      // llama-server in router mode picks the model by this field and
+      // refuses a request without it; a single-model server ignores it.
+      return {
+        ...(options.model ? { model: options.model } : {}),
+        prompt,
+        stream: true,
+        // Keep the work done on the part of the prompt the next request
+        // repeats. Newer servers do so unasked; older ones need telling.
+        cache_prompt: true,
+        temperature: options.temperature,
+        max_tokens: maxTokens,
+        stop
+      }
     case API_PROVIDERS.Oobabooga:
       return {
         prompt,

@@ -18,10 +18,11 @@ import {
   ProviderType,
   validateProvider
 } from "../../common/provider-validation"
-import type { TeamOpen } from "../../common/team"
+import type { TeamApplyRequest, TeamApplyResult, TeamOpen } from "../../common/team"
 import { TwinnyProvider } from "../../common/types"
 import { ExtensionBridge } from "../messaging/bridge"
 
+import { ChatGPTPlanSession } from "./chatgpt-plan"
 import { RemoteCredentials } from "./credentials"
 import { applyDiscoveredServer, discoverLocalServers } from "./discovery"
 import { resolveProviderEndpoint } from "./endpoint"
@@ -54,6 +55,21 @@ const ACTIVE_EVENTS = {
 export interface ProviderManagerHooks {
   /** After connecting to a team or leaving one. */
   teamChanged?(): Promise<void> | void
+  /** Stop requests before plan credentials are revoked and cleared. */
+  chatGPTPlanSigningOut?(): void
+}
+
+const sharedChatGPTPlanRequests = new WeakMap<
+  ExtensionContext,
+  Set<AbortController>
+>()
+
+const chatGPTPlanRequestsFor = (context: ExtensionContext) => {
+  const existing = sharedChatGPTPlanRequests.get(context)
+  if (existing) return existing
+  const created = new Set<AbortController>()
+  sharedChatGPTPlanRequests.set(context, created)
+  return created
 }
 
 const TEAM_FEATURE_LABEL: Record<ProviderType, string> = { chat: "chat", fim: "autocomplete", embedding: "embeddings" }
@@ -62,6 +78,8 @@ export class ProviderManager {
   private readonly _store: ProviderStore
   private readonly _bridge: ExtensionBridge
   private readonly _credentials: RemoteCredentials
+  private readonly _chatGPTPlan: ChatGPTPlanSession
+  private readonly _chatGPTPlanRequests: Set<AbortController>
   private readonly _team: TeamConnection
   /** What an opened link asked the tab to show, until the tab collects it. */
   private _pendingOpen?: TeamOpen
@@ -73,8 +91,10 @@ export class ProviderManager {
     private readonly _hooks: ProviderManagerHooks = {}
   ) {
     this._store = new ProviderStore(context)
+    this._chatGPTPlanRequests = chatGPTPlanRequestsFor(context)
     this._bridge = bridge
     this._credentials = new RemoteCredentials(context)
+    this._chatGPTPlan = ChatGPTPlanSession.shared(context)
     this._policy = new TeamPolicyStore(context.globalState)
     this._team = new TeamConnection(
       this._store,
@@ -126,6 +146,11 @@ export class ProviderManager {
   }
 
   private _policyCheckedAt = 0
+
+  /** Re-reads the team policy if it was last read over a minute ago. */
+  public refreshTeamPolicy(): Promise<void> {
+    return this.refreshPolicy()
+  }
 
   /**
    * Re-reads the team policy when it is stale, applies it to the active
@@ -188,23 +213,26 @@ export class ProviderManager {
   private _registerHandlers() {
     this._bridge.handleAll({
       [PROVIDER_EVENT_NAME.addProvider]: (p) => this.addProvider(p),
+      [PROVIDER_EVENT_NAME.getChatGPTPlanStatus]: () =>
+        this._chatGPTPlan.status(),
+      [PROVIDER_EVENT_NAME.signInChatGPTPlan]: () =>
+        this._chatGPTPlan.signIn(),
+      [PROVIDER_EVENT_NAME.signOutChatGPTPlan]: async () => {
+        for (const controller of this._chatGPTPlanRequests) controller.abort()
+        this._hooks.chatGPTPlanSigningOut?.()
+        const revoked = await this._chatGPTPlan.signOut()
+        if (!revoked) {
+          void window.showWarningMessage(
+            "Signed out of ChatGPT locally, but remote session revocation could not be confirmed. You can disconnect Twinny from ChatGPT Settings."
+          )
+        }
+        return this._chatGPTPlan.status()
+      },
       [PROVIDER_EVENT_NAME.previewTeam]: async (input) => {
         await whenProviderSetupDone()
         return this._team.preview(input)
       },
-      [PROVIDER_EVENT_NAME.applyTeam]: async (input) => {
-        const result = await this._team.apply(input)
-        await this.enforcePolicy()
-        this.broadcastAllActive()
-        await this.broadcastProviders()
-        await this.broadcastPolicy()
-        await this._hooks.teamChanged?.()
-        const features = result.connected.map((type) => TEAM_FEATURE_LABEL[type]).join(", ")
-        void window.showInformationMessage(
-          `Connected to your team: ${features}.${result.connected.includes("embedding") ? " If your embedding model changed, rebuild the workspace index from the Embeddings tab." : ""}`
-        )
-        return result
-      },
+      [PROVIDER_EVENT_NAME.applyTeam]: (input) => this.applyTeam(input),
       [PROVIDER_EVENT_NAME.cancelTeam]: () => this._team.cancel(),
       [PROVIDER_EVENT_NAME.getTeamPolicy]: async () => {
         await this.refreshPolicy()
@@ -240,8 +268,12 @@ export class ProviderManager {
         void this.broadcastActive("fim"),
       [PROVIDER_EVENT_NAME.getAllProviders]: () => this.broadcastProviders(),
       [PROVIDER_EVENT_NAME.importProviders]: () => this.importProviders(),
-      [PROVIDER_EVENT_NAME.listProviderModels]: (p) =>
-        listProviderModels(resolveProviderEndpoint(normalizeProvider(p))),
+      [PROVIDER_EVENT_NAME.listProviderModels]: (p) => {
+        const provider = resolveProviderEndpoint(normalizeProvider(p))
+        return this.withChatGPTPlanSignal(provider, (signal) =>
+          listProviderModels(provider, signal)
+        )
+      },
       [PROVIDER_EVENT_NAME.removeProvider]: (p) => this.removeProvider(p),
       [PROVIDER_EVENT_NAME.resetProvidersToDefaults]: () =>
         this.resetProvidersToDefaults(),
@@ -251,11 +283,27 @@ export class ProviderManager {
         this.setActiveProvider("embedding", p),
       [PROVIDER_EVENT_NAME.setActiveFimProvider]: (p) =>
         this.setActiveProvider("fim", p),
-      [PROVIDER_EVENT_NAME.testProvider]: (p) =>
-        testProvider(resolveProviderEndpoint(normalizeProvider(p))),
+      [PROVIDER_EVENT_NAME.testProvider]: (p) => {
+        const provider = resolveProviderEndpoint(normalizeProvider(p))
+        return this.withChatGPTPlanSignal(provider, (signal) =>
+          testProvider(provider, undefined, signal)
+        )
+      },
       [PROVIDER_EVENT_NAME.updateProvider]: (p) => this.updateProvider(p),
       [PROVIDER_EVENT_NAME.useDiscoveredServer]: (server) =>
         this.useDiscoveredServer(server)
+    })
+  }
+
+  private withChatGPTPlanSignal<T>(
+    provider: TwinnyProvider,
+    run: (signal?: AbortSignal) => Promise<T>
+  ): Promise<T> {
+    if (provider.provider !== API_PROVIDERS.ChatGPTPlan) return run()
+    const controller = new AbortController()
+    this._chatGPTPlanRequests.add(controller)
+    return run(controller.signal).finally(() => {
+      this._chatGPTPlanRequests.delete(controller)
     })
   }
 
@@ -305,6 +353,21 @@ export class ProviderManager {
     )
   }
 
+  /** Makes the previewed team's models the active ones, and tells everything that shows them. */
+  private async applyTeam(input: TeamApplyRequest): Promise<TeamApplyResult> {
+    const result = await this._team.apply(input)
+    await this.enforcePolicy()
+    this.broadcastAllActive()
+    await this.broadcastProviders()
+    await this.broadcastPolicy()
+    await this._hooks.teamChanged?.()
+    const features = result.connected.map((type) => TEAM_FEATURE_LABEL[type]).join(", ")
+    void window.showInformationMessage(
+      `Connected to your team: ${features}.${result.connected.includes("embedding") ? " If your embedding model changed, rebuild the workspace index from the Embeddings tab." : ""}`
+    )
+    return result
+  }
+
   /**
    * An invite or team link was opened (vscode://rjmacarthy.twinny/join).
    * With a code the invite is opened here, so the key never passes through
@@ -325,7 +388,17 @@ export class ProviderManager {
           url: input.url,
           code: input.code
         })
-        open = { url: opened.preview.url, invite: opened }
+        open = { url: opened.preview.url, invite: { name: opened.name, preview: opened.preview } }
+        // Already on this team with this key: its models go back in use now,
+        // and the chat is where to be. Anything else waits to be confirmed.
+        if (opened.known && opened.preview.roles.some((role) => !!role.alias)) {
+          // If that fails the preview is still there to confirm by hand, with the reason on the button's own error.
+          const applied = await this.applyTeam({ previewId: opened.preview.id, replaceExisting: true }).catch(() => undefined)
+          if (applied) {
+            this._bridge.emit(PROVIDER_EVENT_NAME.focusProviderTab, applied.connected.includes("chat") ? WEBUI_TABS.chat : WEBUI_TABS.providers)
+            return { url: opened.preview.url, applied: { name: opened.name, connected: applied.connected } }
+          }
+        }
       } catch (error) {
         open = {
           url: input.url,

@@ -1,8 +1,8 @@
-import type { TeamPolicy } from "../protocol/types"
+import type { TeamAgentPolicy, TeamPolicy } from "../protocol/types"
 
 import type { ProviderType } from "./provider-validation"
 
-export type { TeamPolicy }
+export type { TeamAgentPolicy, TeamPolicy }
 
 /** The policy a developer accepted when connecting, kept until they leave the team. */
 export interface TeamPolicyState {
@@ -70,6 +70,8 @@ export type TeamSignInStatus =
 export interface TeamOpen {
   url: string
   invite?: { name: string; preview: TeamPreview }
+  /** The link was for the team this editor is already on, as the same person: its models are in use again, with nothing to confirm. */
+  applied?: { name: string; connected: ProviderType[] }
   error?: string
 }
 

@@ -19,14 +19,16 @@ import type { UsageSummary } from "../usage"
 import { api, ApiError, openPageLink } from "./api"
 import { AuditPage } from "./audit"
 import { ConfigurationPanel } from "./configuration"
+import { OpenInEditor } from "./editor"
 import { fmt } from "./format"
 import { rememberHostNames } from "./host-names"
 import { MemberApp } from "./member"
 import { OTHER, OverviewPage, Series } from "./overview"
 import { CreatedKey, KeysResponse, PeoplePage } from "./people"
 import { PlanPage } from "./plan"
-import { PluginIcon, PluginPage, PluginsPage } from "./plugins"
+import { PageSkeleton, PluginIcon, PluginPage, PluginsPage } from "./plugins"
 import { RecordingsPanel } from "./recordings"
+import { navigate, splitRoute, useRoute } from "./route"
 import { UsagePage } from "./usage"
 
 type Period = "24h" | "7d" | "30d"
@@ -200,37 +202,31 @@ const App = () => {
   const [error, setError] = useState<string | undefined>()
   const [signInError, setSignInError] = useState<string | undefined>()
   const [loading, setLoading] = useState(false)
-  const [view, setViewState] = useState<AdminView>(() => {
+  // The address names the view (and, after a "/", a place inside it), so Back and Forward move between them.
+  const routeView = splitRoute(useRoute()).view
+  const [fallback] = useState<AdminView>(() => {
     try {
-      const hash = location.hash.replace(/^#/, "")
-      if (isView(hash)) return hash
       const remembered = sessionStorage.getItem(VIEW_KEY)
       return isView(remembered) ? remembered : "overview"
     } catch {
       return "overview"
     }
   })
+  const view: AdminView = isView(routeView) ? routeView : fallback
   const [pendingSignIns, setPendingSignIns] = useState(0)
   const [refreshedAt, setRefreshedAt] = useState<number | null>(null)
 
-  // The tab survives a reload and the URL names it, so a link can point at one.
-  const setView = useCallback((next: AdminView) => {
-    setViewState(next)
+  // Each view is a history entry; the last one is also remembered for a tab opened without an address.
+  const setView = useCallback((next: AdminView) => navigate(next), [])
+  useEffect(() => {
+    // An address that names no view (none, or a stale one) settles on the one shown, without an entry of its own.
+    if (!isView(routeView)) navigate(view, { replace: true })
     try {
-      sessionStorage.setItem(VIEW_KEY, next)
-      history.replaceState(null, "", `#${next}`)
+      sessionStorage.setItem(VIEW_KEY, view)
     } catch {
       // Nothing to remember.
     }
-  }, [])
-  useEffect(() => {
-    const onHash = () => {
-      const hash = location.hash.replace(/^#/, "")
-      if (isView(hash)) setViewState(hash)
-    }
-    window.addEventListener("hashchange", onHash)
-    return () => window.removeEventListener("hashchange", onHash)
-  }, [])
+  }, [routeView, view])
 
   const signOut = useCallback(() => {
     try {
@@ -307,7 +303,7 @@ const App = () => {
     try {
       const [status, usage, keys, store] = await Promise.all([
         api<RemoteStatus>("/twinny/v1/status", key),
-        api<UsageSummary>(`/twinny/v1/admin/usage?since=${period}`, key),
+        api<UsageSummary>(`/twinny/v1/admin/usage?since=${period}&compare=previous`, key),
         api<KeysResponse>("/twinny/v1/admin/keys", key),
         // An older gateway has no plugins; the store is then empty.
         api<{ plugins: PluginSummary[]; licensed: boolean }>("/twinny/v1/admin/plugins", key).catch(() => ({ plugins: [] as PluginSummary[], licensed: false }))
@@ -422,6 +418,7 @@ const App = () => {
 
   const navButton = (target: AdminView, label: React.ReactNode) => (
     <button key={target} className={view === target ? "on" : ""} onClick={() => setView(target)} aria-current={view === target ? "page" : undefined}>
+      {view === target && <i className="mark" aria-hidden="true" />}
       {label}
     </button>
   )
@@ -430,7 +427,7 @@ const App = () => {
 
   return (
     <div className="app">
-      <header className="top">
+      <header className={`top ${loading ? "busy" : ""}`}>
         <h1>
           twinny<span>-server</span>
         </h1>
@@ -452,8 +449,9 @@ const App = () => {
             ))}
           </span>
         )}
+        {key !== DEMO_KEY && <OpenInEditor apiKey={key} />}
         <button className="ghost" onClick={() => void load()} disabled={loading} title={refreshedAt ? `Refreshed ${new Date(refreshedAt).toLocaleTimeString()}; refreshes itself every minute` : undefined}>
-          {loading ? "…" : "refresh"}
+          refresh
         </button>
         <span className="who" title="Signed in with this admin key">
           {who.key}
@@ -489,9 +487,9 @@ const App = () => {
             )
           )}
         </nav>
-        <div className="main">
+        <div className={`main ${data ? "ready" : ""}`}>
           {error && <div className="error-bar">{error}</div>}
-          {!data && !error && <div className="loading">Loading…</div>}
+          {!data && !error && <PageSkeleton tiles={5} />}
 
           <div hidden={view !== "recordings"}>{view === "recordings" && <RecordingsPanel apiKey={key} features={features} />}</div>
           <div hidden={view !== "audit"}>{view === "audit" && <AuditPage apiKey={key} />}</div>

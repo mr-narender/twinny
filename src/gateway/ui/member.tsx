@@ -10,15 +10,12 @@ import type { RemoteIdentity } from "../../protocol/types"
 import type { PluginSummary } from "../plugins/host"
 
 import { api, ApiError } from "./api"
-import { PluginIcon, PluginPage } from "./plugins"
+import { OpenInEditor } from "./editor"
+import { PageSkeleton, PluginIcon, PluginPage } from "./plugins"
+import { navigate, splitRoute, useRoute } from "./route"
 
 const VIEW_PREFIX = "plugin:"
 
-/** The plugin the URL names, so a link can point at one. */
-const openedInHash = (): string | undefined => {
-  const hash = location.hash.replace(/^#/, "")
-  return hash.startsWith(VIEW_PREFIX) ? hash.slice(VIEW_PREFIX.length) : undefined
-}
 
 interface MemberAppProps {
   apiKey: string
@@ -30,16 +27,10 @@ interface MemberAppProps {
 export const MemberApp = ({ apiKey, who, onSignOut }: MemberAppProps) => {
   const [plugins, setPlugins] = useState<PluginSummary[] | null>(null)
   const [error, setError] = useState<string | undefined>()
-  const [opened, setOpenedState] = useState<string | undefined>(openedInHash)
-
-  const setOpened = useCallback((id: string) => {
-    setOpenedState(id)
-    try {
-      history.replaceState(null, "", `#${VIEW_PREFIX}${id}`)
-    } catch {
-      // Nothing to remember.
-    }
-  }, [])
+  // The address names the plugin (and, after a "/", a place inside it), so Back and Forward move between them.
+  const routeView = splitRoute(useRoute()).view
+  const opened = routeView.startsWith(VIEW_PREFIX) ? routeView.slice(VIEW_PREFIX.length) : undefined
+  const setOpened = useCallback((id: string) => navigate(`${VIEW_PREFIX}${id}`), [])
 
   const load = useCallback(async () => {
     try {
@@ -73,6 +64,7 @@ export const MemberApp = ({ apiKey, who, onSignOut }: MemberAppProps) => {
           twinny<span>-server</span>
         </h1>
         <span className="spacer" />
+        <OpenInEditor apiKey={apiKey} />
         <span className="who" title="Signed in with this developer key">
           {who.key}
         </span>
@@ -86,6 +78,7 @@ export const MemberApp = ({ apiKey, who, onSignOut }: MemberAppProps) => {
           <div className="group">Plugins</div>
           {plugins?.map((plugin) => (
             <button key={plugin.id} className={current?.id === plugin.id ? "on" : ""} onClick={() => setOpened(plugin.id)} aria-current={current?.id === plugin.id ? "page" : undefined}>
+              {current?.id === plugin.id && <i className="mark" aria-hidden="true" />}
               <span className="nav-plugin">
                 <PluginIcon id={plugin.id} size={14} />
                 {plugin.name}
@@ -93,9 +86,9 @@ export const MemberApp = ({ apiKey, who, onSignOut }: MemberAppProps) => {
             </button>
           ))}
         </nav>
-        <div className="main">
+        <div className={`main ${plugins ? "ready" : ""}`}>
           {error && <div className="error-bar">{error}</div>}
-          {!plugins && !error && <div className="loading">Loading…</div>}
+          {!plugins && !error && <PageSkeleton />}
           {plugins && !current && (
             <div className="empty">
               Nothing is shared with {who.key} yet. An admin can share a plugin with you on the Plugins page; the rest of this page is for admins.
